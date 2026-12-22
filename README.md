@@ -173,7 +173,10 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 | `SRAVAANI_ALLOW_PRIVATE_URLS` | No | `1` lets `url` reach private or internal addresses; default `0`, keep it that way on an exposed server |
 | `SRAVAANI_ALLOW_NO_KEY` | No | `1` starts without a key; only on a fully private network; default `0` |
 | `SRAVAANI_MODEL` | No | Hugging Face model id; default `ARTPARK-IISc/SraVaani-1.0` |
-| `SRAVAANI_WORKERS` | No | Model copies serving requests in parallel; default `8` |
+| `SRAVAANI_MODE` | No | `auto` (default): `batch` on a GPU, `pool` on CPU. `batch` loads one model and transcribes pieces from all concurrent calls together in shared GPU batches; `pool` runs `SRAVAANI_WORKERS` separate model copies |
+| `SRAVAANI_BATCH_PIECES` | No | Batch mode: most 30-second pieces per GPU pass, across all waiting calls; default `32`. Lower it if the GPU runs out of memory |
+| `SRAVAANI_BATCH_WAIT_MS` | No | Batch mode: how long to wait for more calls before starting a GPU pass; default `40` |
+| `SRAVAANI_WORKERS` | No | Pool mode only: model copies serving requests in parallel; default `8`. On a GPU use batch mode instead: separate copies take turns on one GPU and are slower |
 | `SRAVAANI_DEVICE` | No | `auto` (GPU if visible, else CPU), `cuda`, `cuda:1` or `cpu`; default `auto` |
 | `SRAVAANI_THREADS` | No | CPU threads per worker; default splits the cores evenly on CPU, `2` on GPU |
 | `SRAVAANI_PIECE_BATCH` | No | 30-second pieces sent to the model together; default `8`. Lower it to save memory |

@@ -17,6 +17,9 @@ SRAVAANI_WORKER_RAM_GB = float(os.getenv("SRAVAANI_WORKER_RAM_GB") or 4.5)
 SRAVAANI_WORKER_GPU_GB = float(os.getenv("SRAVAANI_WORKER_GPU_GB") or 3.5)
 SRAVAANI_FP16 = (os.getenv("SRAVAANI_FP16") or "0") == "1"
 SRAVAANI_JIT_OPT = (os.getenv("SRAVAANI_JIT_OPT") or ("0" if os.name == "nt" else "1")) == "1"
+SRAVAANI_MODE = (os.getenv("SRAVAANI_MODE") or "auto").lower()
+SRAVAANI_BATCH_PIECES = int(os.getenv("SRAVAANI_BATCH_PIECES") or 32)
+SRAVAANI_BATCH_WAIT_MS = int(os.getenv("SRAVAANI_BATCH_WAIT_MS") or 40)
 
 SRAVAANI_API_KEY = os.getenv("SRAVAANI_API_KEY") or ""
 SRAVAANI_HOST = os.getenv("SRAVAANI_HOST") or "127.0.0.1"

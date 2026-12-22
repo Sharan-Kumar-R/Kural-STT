@@ -1,11 +1,14 @@
-"""HTTP transcription service: POST audio, get SraVaani native-script text back, served by a pool of model workers."""
+"""HTTP transcription service: POST audio, get SraVaani native-script text back, from one batched GPU model or a pool of model workers."""
 import asyncio
 import ipaddress
+import itertools
 import multiprocessing
 import os
+import queue
 import socket
 import secrets
 import tempfile
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -25,8 +28,98 @@ CHUNK = 1 << 20
 MIN_KEY_LENGTH = 24
 MAX_REDIRECTS = 5
 
-state = {"pool": None, "device": None, "workers": 0, "threads": 0, "started": None, "inflight": 0, "served": 0, "failed": 0}
+state = {"pool": None, "batcher": None, "mode": None, "device": None, "workers": 0, "threads": 0, "started": None,
+         "inflight": 0, "served": 0, "failed": 0}
 pool_lock = asyncio.Lock()
+
+
+class Batcher:
+    """One GPU process holding one model; pieces from concurrent calls are transcribed together in shared batches."""
+
+    def __init__(self, device: str, threads: int):
+        self.device, self.threads = device, threads
+        self.ctx = multiprocessing.get_context("spawn")
+        self.futures = {}
+        self.ids = itertools.count()
+        self.lock = threading.Lock()
+        self.gen = 0
+        self.loop = None
+        self.proc = None
+        self.batches = 0
+        self.batch_pieces = 0
+        self.restarts = 0
+
+    def start(self) -> None:
+        """Start a GPU process, route new calls to it at once, and block until its model is loaded."""
+        requests, results = self.ctx.Queue(), self.ctx.Queue()
+        proc = self.ctx.Process(target=tr.batch_loop, daemon=True, args=(self.device, self.threads, requests, results,
+                                                                         settings.SRAVAANI_BATCH_PIECES, settings.SRAVAANI_BATCH_WAIT_MS))
+        proc.start()
+        with self.lock:
+            self.requests, self.results, self.proc = requests, results, proc
+            self.gen += 1
+        while True:
+            try:
+                msg = results.get(timeout=5)
+            except queue.Empty:
+                if not proc.is_alive():
+                    raise RuntimeError("The GPU process exited while loading the model; see the log above.")
+                continue
+            if msg[0] == "ready":
+                return
+
+    def run_reader(self, loop) -> None:
+        """Start the thread that hands results back to waiting requests."""
+        self.loop = loop
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _resolve(self, req_id, payload) -> None:
+        """Complete one waiting request with its result, if it is still waiting."""
+        with self.lock:
+            fut, _ = self.futures.pop(req_id, (None, None))
+        if fut is not None:
+            self.loop.call_soon_threadsafe(lambda: fut.done() or fut.set_result(payload))
+
+    def _restart(self) -> None:
+        """Replace a dead GPU process and fail every call that was queued on it so it can be retried."""
+        print("GPU process crashed natively; restarting it", flush=True)
+        old = self.gen
+        self.restarts += 1
+        self.start()
+        with self.lock:
+            lost = [req_id for req_id, (_, gen) in self.futures.items() if gen <= old]
+        for req_id in lost:
+            self._resolve(req_id, {"error": "crashed"})
+
+    def _read(self) -> None:
+        """Forward GPU results to requests; restart the GPU process if it dies."""
+        last_group = None
+        while True:
+            try:
+                req_id, payload = self.results.get(timeout=5)
+            except queue.Empty:
+                if not self.proc.is_alive():
+                    self._restart()
+                continue
+            if "batch_pieces" in payload and payload.get("group") != last_group:
+                self.batches += 1
+                self.batch_pieces += payload["batch_pieces"]
+                last_group = payload["group"]
+            self._resolve(req_id, payload)
+
+    async def transcribe(self, pieces) -> dict:
+        """Queue one call's pieces for the GPU and wait for its text."""
+        fut = asyncio.get_running_loop().create_future()
+        req_id = next(self.ids)
+        with self.lock:
+            self.futures[req_id] = (fut, self.gen)
+            self.requests.put((req_id, pieces))
+        return await fut
+
+    def stop(self) -> None:
+        """Ask the GPU process to exit."""
+        if self.proc and self.proc.is_alive():
+            self.requests.put(None)
 
 
 def new_pool() -> ProcessPoolExecutor:
@@ -55,15 +148,29 @@ async def lifespan(_app: FastAPI):
         raise SystemExit(f"SRAVAANI_API_KEY is too weak: use at least {MIN_KEY_LENGTH} random characters, "
                          "e.g. python -c \"import secrets; print(secrets.token_urlsafe(32))\"")
     state["device"] = tr.pick_device()
-    state["workers"] = tr.safe_workers(state["device"], max(1, settings.SRAVAANI_WORKERS))
-    state["threads"] = tr.threads_per_worker(state["device"], state["workers"])
-    state["pool"] = new_pool()
-    print(f"loading {state['workers']} SraVaani workers on {state['device']} ({state['threads']} threads each)...", flush=True)
-    await warm_up(state["pool"])
+    mode = settings.SRAVAANI_MODE
+    state["mode"] = mode if mode in ("batch", "pool") else ("batch" if state["device"].startswith("cuda") else "pool")
+    if state["mode"] == "batch":
+        state["workers"] = 1
+        state["threads"] = tr.threads_per_worker(state["device"], 1)
+        state["batcher"] = Batcher(state["device"], state["threads"])
+        print(f"loading one batched SraVaani model on {state['device']} (up to {settings.SRAVAANI_BATCH_PIECES} pieces per batch, "
+              f"{settings.SRAVAANI_BATCH_WAIT_MS} ms wait)...", flush=True)
+        await asyncio.to_thread(state["batcher"].start)
+        state["batcher"].run_reader(asyncio.get_running_loop())
+    else:
+        state["workers"] = tr.safe_workers(state["device"], max(1, settings.SRAVAANI_WORKERS))
+        state["threads"] = tr.threads_per_worker(state["device"], state["workers"])
+        state["pool"] = new_pool()
+        print(f"loading {state['workers']} SraVaani workers on {state['device']} ({state['threads']} threads each)...", flush=True)
+        await warm_up(state["pool"])
     state["started"] = time.time()
     print("ready", flush=True)
     yield
-    state["pool"].shutdown(wait=False, cancel_futures=True)
+    if state["batcher"]:
+        state["batcher"].stop()
+    if state["pool"]:
+        state["pool"].shutdown(wait=False, cancel_futures=True)
 
 
 app = FastAPI(title="Kural-STT", version="1.0", lifespan=lifespan,
@@ -190,10 +297,32 @@ async def run_in_pool(path: str) -> dict:
             raise HTTPException(status_code=504, detail=f"Transcription took longer than {settings.SRAVAANI_REQUEST_TIMEOUT} s.")
 
 
+async def run_batched(path: str) -> dict:
+    """Decode one file here, then transcribe its pieces in the shared GPU batches, retrying once if the GPU process crashed."""
+    pieces, audio_sec = await asyncio.to_thread(tr.decode, path)
+    for attempt in range(2):
+        try:
+            out = await asyncio.wait_for(state["batcher"].transcribe(pieces), timeout=settings.SRAVAANI_REQUEST_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail=f"Transcription took longer than {settings.SRAVAANI_REQUEST_TIMEOUT} s.")
+        if out.get("error") == "crashed":
+            if attempt:
+                raise HTTPException(status_code=500, detail="The model crashed on this audio twice.")
+            continue
+        if out.get("error"):
+            raise HTTPException(status_code=422, detail=f"Could not transcribe this audio: {out['error']}"[:300])
+        return {"text": out["text"], "audio_sec": audio_sec, "infer_sec": out["infer_sec"], "pieces": out["pieces"],
+                "batch_calls": out["batch_calls"], "batch_pieces": out["batch_pieces"], "device": state["device"]}
+
+
 @app.get("/health")
 def health() -> dict:
     """Service status: device, worker count and request counters."""
+    b = state["batcher"]
+    batching = {"batches": b.batches, "avg_batch_pieces": round(b.batch_pieces / b.batches, 1) if b.batches else 0,
+                "gpu_restarts": b.restarts} if b else {}
     return {"status": "ok" if state["started"] else "starting", "model": settings.SRAVAANI_MODEL, "device": state["device"],
+            "mode": state["mode"], **batching,
             "workers": state["workers"], "threads_per_worker": state["threads"], "busy": state["inflight"],
             "served": state["served"], "failed": state["failed"],
             "uptime_sec": round(time.time() - state["started"]) if state["started"] else 0,
@@ -223,7 +352,7 @@ async def transcribe(file: Optional[UploadFile] = File(None, description="Audio 
     try:
         size = await save_upload(file, path) if file else await asyncio.to_thread(fetch_url, url, referer, path)
         try:
-            result = await run_in_pool(path)
+            result = await (run_batched(path) if state["batcher"] else run_in_pool(path))
         except HTTPException:
             raise
         except Exception as ex:
