@@ -10,7 +10,7 @@
 
 🎧 Self-hosted speech-to-text for phone calls in Indian languages, served over a secure HTTP API.
 
-Kural-STT runs [SraVaani-1.0](https://huggingface.co/ARTPARK-IISc/SraVaani-1.0) (ARTPARK / IISc, 65 Indian languages and dialects) on your own GPU or CPU. Upload a recording, or give its URL, and get the transcript back in the call's own script. No inference provider hosts SraVaani today, so this is how you run it as a service.
+Kural-STT runs SraVaani (ARTPARK / IISc, Indian languages and dialects) on your own GPU or CPU: [SraVaani-1.0](https://huggingface.co/ARTPARK-IISc/SraVaani-1.0), the default, or the newer [SraVaani-1.5](https://huggingface.co/ARTPARK-IISc/SraVaani-1.5), chosen with one setting. See [SraVaani 1.0 vs 1.5](#sravaani-10-vs-15). Upload a recording, or give its URL, and get the transcript back in the call's own script. No inference provider hosts SraVaani today, so this is how you run it as a service.
 
 ## Benchmark
 
@@ -49,9 +49,35 @@ GPU speed has not been measured yet; see [Performance and sizing](#performance-a
 - SraVaani writes the call's own script. The scores above use an LLM translation to English (Groq `openai/gpt-oss-120b`) so every system is judged in the same language. This API returns the native-script text only.
 - The translation writes numbers as words ("one lakh"), which matters if your downstream steps expect digits.
 
+## SraVaani 1.0 vs 1.5
+
+SraVaani-1.0 was released in October 2026 and is what this service ran first. SraVaani-1.5 (December 2026) is a fine-tune of 1.0 with a larger vocabulary, code-switched English written in Latin script, a language option, and a lower reported word error rate on ARTPARK's own test sets.
+
+| | SraVaani-1.0 | SraVaani-1.5 |
+| --- | --- | --- |
+| Set with | `SRAVAANI_MODEL=ARTPARK-IISc/SraVaani-1.0` (default) | `SRAVAANI_MODEL=ARTPARK-IISc/SraVaani-1.5` |
+| English words in a call | Written in the call's script | Written in Latin script |
+| `language` option on `/transcribe` | Not available (returns 400) | Keeps the output in that language's script, e.g. `tamil` |
+| `blank_penalty` option on `/transcribe` | Not available | With `language` only; `SRAVAANI_BLANK_PENALTY` sets the default. At 0 (the model's default) 1.5 drops much of a phone call; we use 2; 4 and above start to loop |
+
+**1.0 vs 1.5 on the same 200 calls** (December 2026). Each system's text went through the same LLM translation with the same domain glossary, then the judge scored it against Sarvam's English for that call (0 to 100, critical facts counted double), two shuffled passes per call:
+
+| System | All | Hindi | Kannada | Malayalam | Tamil | Telugu |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **SraVaani-1.0 (this repo)** | **86.4** | 86.5 | **87.5** | **88.4** | **87.5** | **82.3** |
+| SraVaani-1.5 (this repo, `language` set, `blank_penalty=2`) | 78.5 | **89.9** | 78.5 | 69.1 | 80.6 | 74.4 |
+| SraVaani-1.5, ARTPARK hosted API (134 calls) | 62.6 | 88.5 | 47.5 | 55.5 | 52.8 | 53.2 |
+
+- 1.5 is better than 1.0 by more than 2 points on 38 calls and worse on 86. It loses a critical fact (amount, gold weight, name, branch, request, outcome) 1.09 times per call against 0.68.
+- 1.5 wins in Hindi only. Malayalam drops most, and there 1.5 also writes almost no English in Latin script (3% of letters, against about 37% in the other languages).
+- The hosted API runs 1.5 on 30-second clips with the default `blank_penalty`; most of its gap comes from that setting, not the clips (1.0 on the same clips scores 86.9).
+- In a blind three-way round with no answer key, the judge scored coverage at Sarvam 90.1, SraVaani-1.0 87.1, SraVaani-1.5 78.4.
+
+**Our take:** keep 1.0 as the default for mixed South Indian call traffic. 1.5 is worth it for Hindi-only traffic.
+
 ## Features
 
-- SraVaani-1.0 on GPU or CPU, with long calls split into 30-second pieces
+- SraVaani-1.0 or 1.5 on GPU or CPU, with long calls split into 30-second pieces
 - HTTP API: upload a file or give a recording URL, get the transcript and timing back
 - Parallel model workers (8 by default), warmed up at startup and capped automatically to fit RAM and GPU memory
 - API key required, private-network fetches blocked, size, time and queue limits
@@ -143,12 +169,12 @@ MP3 decoding goes through `soundfile` (libsndfile), bundled with the wheel, so n
 
 The SraVaani weights are gated.
 
-1. Visit the [SraVaani-1.0 model page](https://huggingface.co/ARTPARK-IISc/SraVaani-1.0)
-2. Sign in and accept the access conditions
+1. Visit the [SraVaani-1.0](https://huggingface.co/ARTPARK-IISc/SraVaani-1.0) or [SraVaani-1.5](https://huggingface.co/ARTPARK-IISc/SraVaani-1.5) model page
+2. Sign in and accept the access conditions (each model is accepted separately)
 3. Open [Hugging Face → Settings → Access Tokens](https://huggingface.co/settings/tokens)
 4. Create a token with **Read** access
 
-The first start downloads about 909 MB of weights into `hf/`.
+The first start downloads the weights into `hf/`: about 909 MB for 1.0, 940 MB for 1.5.
 
 ### 2. Environment File
 
@@ -172,7 +198,7 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 | `SRAVAANI_ALLOW_URL` | No | `0` disables the `url` option so only uploads are accepted; default `1` |
 | `SRAVAANI_ALLOW_PRIVATE_URLS` | No | `1` lets `url` reach private or internal addresses; default `0`, keep it that way on an exposed server |
 | `SRAVAANI_ALLOW_NO_KEY` | No | `1` starts without a key; only on a fully private network; default `0` |
-| `SRAVAANI_MODEL` | No | Hugging Face model id; default `ARTPARK-IISc/SraVaani-1.0` |
+| `SRAVAANI_MODEL` | No | Hugging Face model id or a local folder; default `ARTPARK-IISc/SraVaani-1.0`. Set `ARTPARK-IISc/SraVaani-1.5` for the newer model. `/health` reports the loaded `checkpoint` |
 | `SRAVAANI_MODE` | No | `auto` (default): `batch` on a GPU, `pool` on CPU. `batch` loads one model and transcribes pieces from all concurrent calls together in shared GPU batches; `pool` runs `SRAVAANI_WORKERS` separate model copies |
 | `SRAVAANI_BATCH_PIECES` | No | Batch mode: most 30-second pieces per GPU pass, across all waiting calls; default `32`. Lower it if the GPU runs out of memory |
 | `SRAVAANI_BATCH_WAIT_MS` | No | Batch mode: how long to wait for more calls before starting a GPU pass; default `40` |
@@ -247,7 +273,7 @@ print(r.json()["text"])
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /transcribe` | One recording in (`file` upload or `url` form field, optional `referer` and `call_id`), transcript out |
+| `POST /transcribe` | One recording in (`file` upload or `url` form field, optional `referer`, `call_id` and, on 1.5, `language`), transcript out |
 | `GET /health` | Device, worker count, busy workers, requests served and failed; no key needed |
 | `GET /docs` | Interactive API documentation |
 

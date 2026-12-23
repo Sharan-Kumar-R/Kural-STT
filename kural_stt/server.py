@@ -29,7 +29,7 @@ MIN_KEY_LENGTH = 24
 MAX_REDIRECTS = 5
 
 state = {"pool": None, "batcher": None, "mode": None, "device": None, "workers": 0, "threads": 0, "started": None,
-         "inflight": 0, "served": 0, "failed": 0}
+         "inflight": 0, "served": 0, "failed": 0, "model_info": None}
 pool_lock = asyncio.Lock()
 
 
@@ -66,6 +66,7 @@ class Batcher:
                     raise RuntimeError("The GPU process exited while loading the model; see the log above.")
                 continue
             if msg[0] == "ready":
+                state["model_info"] = msg[1]
                 return
 
     def run_reader(self, loop) -> None:
@@ -107,13 +108,13 @@ class Batcher:
                 last_group = payload["group"]
             self._resolve(req_id, payload)
 
-    async def transcribe(self, pieces) -> dict:
+    async def transcribe(self, pieces, language=None, blank_penalty=None) -> dict:
         """Queue one call's pieces for the GPU and wait for its text."""
         fut = asyncio.get_running_loop().create_future()
         req_id = next(self.ids)
         with self.lock:
             self.futures[req_id] = (fut, self.gen)
-            self.requests.put((req_id, pieces))
+            self.requests.put((req_id, pieces, (language, blank_penalty)))
         return await fut
 
     def stop(self) -> None:
@@ -132,14 +133,15 @@ def new_pool() -> ProcessPoolExecutor:
 async def warm_up(pool: ProcessPoolExecutor) -> None:
     """Start every worker and load its model before the first request arrives."""
     loop = asyncio.get_running_loop()
-    await asyncio.gather(*[loop.run_in_executor(pool, tr._ready) for _ in range(state["workers"])])
+    ready = await asyncio.gather(*[loop.run_in_executor(pool, tr._ready) for _ in range(state["workers"])])
+    state["model_info"] = ready[0]
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Create and warm the worker pool on startup, shut it down on exit."""
     if not settings.HF_TOKEN:
-        raise SystemExit("Set HF_TOKEN in .env and accept the SraVaani-1.0 terms on Hugging Face; the weights are gated.")
+        raise SystemExit("Set HF_TOKEN in .env and accept the model's terms on Hugging Face; the SraVaani weights are gated.")
     key = settings.SRAVAANI_API_KEY
     if not key and not settings.SRAVAANI_ALLOW_NO_KEY:
         raise SystemExit("Set SRAVAANI_API_KEY in .env (24+ random characters) before starting the API. "
@@ -165,7 +167,7 @@ async def lifespan(_app: FastAPI):
         print(f"loading {state['workers']} SraVaani workers on {state['device']} ({state['threads']} threads each)...", flush=True)
         await warm_up(state["pool"])
     state["started"] = time.time()
-    print("ready", flush=True)
+    print(f"ready: {state['model_info']['checkpoint']}", flush=True)
     yield
     if state["batcher"]:
         state["batcher"].stop()
@@ -174,7 +176,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Kural-STT", version="1.0", lifespan=lifespan,
-              description="SraVaani-1.0 speech-to-text for Indian-language calls. Returns native-script text; no translation.")
+              description="SraVaani speech-to-text for Indian-language calls (1.0 or 1.5, set by SRAVAANI_MODEL). "
+                          "Returns native-script text; no translation.")
 
 
 def check_key(authorization: Optional[str], x_api_key: Optional[str]) -> None:
@@ -278,13 +281,13 @@ def fetch_url(url: str, referer: Optional[str], path: str) -> int:
     return size
 
 
-async def run_in_pool(path: str) -> dict:
+async def run_in_pool(path: str, language: Optional[str] = None, blank_penalty: Optional[float] = None) -> dict:
     """Transcribe one file in the worker pool, rebuilding the pool once if a worker crashed natively."""
     loop = asyncio.get_running_loop()
     for attempt in range(2):
         pool = state["pool"]
         try:
-            return await asyncio.wait_for(loop.run_in_executor(pool, tr._work_file, path), timeout=settings.SRAVAANI_REQUEST_TIMEOUT)
+            return await asyncio.wait_for(loop.run_in_executor(pool, tr._work_file, path, language, blank_penalty), timeout=settings.SRAVAANI_REQUEST_TIMEOUT)
         except BrokenProcessPool:
             async with pool_lock:
                 if state["pool"] is pool:
@@ -297,12 +300,12 @@ async def run_in_pool(path: str) -> dict:
             raise HTTPException(status_code=504, detail=f"Transcription took longer than {settings.SRAVAANI_REQUEST_TIMEOUT} s.")
 
 
-async def run_batched(path: str) -> dict:
+async def run_batched(path: str, language: Optional[str] = None, blank_penalty: Optional[float] = None) -> dict:
     """Decode one file here, then transcribe its pieces in the shared GPU batches, retrying once if the GPU process crashed."""
     pieces, audio_sec = await asyncio.to_thread(tr.decode, path)
     for attempt in range(2):
         try:
-            out = await asyncio.wait_for(state["batcher"].transcribe(pieces), timeout=settings.SRAVAANI_REQUEST_TIMEOUT)
+            out = await asyncio.wait_for(state["batcher"].transcribe(pieces, language, blank_penalty), timeout=settings.SRAVAANI_REQUEST_TIMEOUT)
         except asyncio.TimeoutError:
             raise HTTPException(status_code=504, detail=f"Transcription took longer than {settings.SRAVAANI_REQUEST_TIMEOUT} s.")
         if out.get("error") == "crashed":
@@ -321,7 +324,9 @@ def health() -> dict:
     b = state["batcher"]
     batching = {"batches": b.batches, "avg_batch_pieces": round(b.batch_pieces / b.batches, 1) if b.batches else 0,
                 "gpu_restarts": b.restarts} if b else {}
-    return {"status": "ok" if state["started"] else "starting", "model": settings.SRAVAANI_MODEL, "device": state["device"],
+    info = state.get("model_info") or {}
+    return {"status": "ok" if state["started"] else "starting", "model": settings.SRAVAANI_MODEL,
+            "checkpoint": info.get("checkpoint"), "language_option": info.get("language", False), "device": state["device"],
             "mode": state["mode"], **batching,
             "workers": state["workers"], "threads_per_worker": state["threads"], "busy": state["inflight"],
             "served": state["served"], "failed": state["failed"],
@@ -334,11 +339,20 @@ async def transcribe(file: Optional[UploadFile] = File(None, description="Audio 
                      url: Optional[str] = Form(None, description="Or a recording URL to download instead of uploading"),
                      referer: Optional[str] = Form(None, description="Referer header for the url download, e.g. https://example.com/"),
                      call_id: Optional[str] = Form(None, description="Optional id echoed back in the response"),
+                     language: Optional[str] = Form(None, description="SraVaani 1.5+: keep the output in this language's script "
+                                                    "(English words stay in Latin), e.g. tamil or ta. Default: detected"),
+                     blank_penalty: Optional[float] = Form(None, ge=0, le=10, description="SraVaani 1.5+, with language: raise when "
+                                                           "output is too short, lower if it repeats. Default: SRAVAANI_BLANK_PENALTY"),
                      authorization: Optional[str] = Header(None), x_api_key: Optional[str] = Header(None)) -> dict:
     """Transcribe one recording with SraVaani and return its native-script text."""
     check_key(authorization, x_api_key)
     if bool(file) == bool(url):
         raise HTTPException(status_code=400, detail="Send exactly one of: a 'file' upload or a 'url' form field.")
+    language = (language or "").strip() or None
+    if blank_penalty is not None and not language:
+        raise HTTPException(status_code=400, detail="'blank_penalty' only applies together with 'language'.")
+    if language and not (state.get("model_info") or {}).get("language"):
+        raise HTTPException(status_code=400, detail=f"'language' needs SraVaani-1.5 or later; this server runs {settings.SRAVAANI_MODEL}.")
     if url and not settings.SRAVAANI_ALLOW_URL:
         raise HTTPException(status_code=400, detail="URL downloads are switched off on this server; upload the file instead.")
     if state["inflight"] >= state["workers"] + settings.SRAVAANI_MAX_QUEUE:
@@ -352,7 +366,7 @@ async def transcribe(file: Optional[UploadFile] = File(None, description="Audio 
     try:
         size = await save_upload(file, path) if file else await asyncio.to_thread(fetch_url, url, referer, path)
         try:
-            result = await (run_batched(path) if state["batcher"] else run_in_pool(path))
+            result = await (run_batched(path, language, blank_penalty) if state["batcher"] else run_in_pool(path, language, blank_penalty))
         except HTTPException:
             raise
         except Exception as ex:
@@ -360,7 +374,7 @@ async def transcribe(file: Optional[UploadFile] = File(None, description="Audio 
                 raise HTTPException(status_code=415, detail="Not a readable audio file. Send mp3, wav, m4a, ogg or flac.")
             raise HTTPException(status_code=422, detail=f"Could not transcribe this audio: {type(ex).__name__}: {ex}"[:300])
         state["served"] += 1
-        return {"call_id": call_id, **result, "bytes": size, "total_sec": round(time.time() - t0, 2),
+        return {"call_id": call_id, **result, "language": language, "bytes": size, "total_sec": round(time.time() - t0, 2),
                 "x_real_time": round(result["audio_sec"] / max(result["infer_sec"], 0.01), 1)}
     except HTTPException:
         state["failed"] += 1

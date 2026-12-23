@@ -85,8 +85,35 @@ def load_model(device: str = "cpu", threads: int = 0):
     t0 = time.time()
     model = AutoModel.from_pretrained(settings.SRAVAANI_MODEL, trust_remote_code=True, token=settings.HF_TOKEN, **kwargs)
     model = model.to(device).eval()
-    print(f"[pid {os.getpid()}] model loaded on {device} with {threads or torch.get_num_threads()} threads in {time.time() - t0:.0f}s", flush=True)
+    print(f"[pid {os.getpid()}] {model_info(model)['checkpoint']} loaded on {device} with {threads or torch.get_num_threads()} threads "
+          f"in {time.time() - t0:.0f}s", flush=True)
     return model
+
+
+def supports_language(model) -> bool:
+    """True when the model can restrict its output to a language's script (SraVaani 1.5 and later)."""
+    import inspect
+
+    return "languages" in inspect.signature(model.transcribe).parameters
+
+
+def model_info(model) -> dict:
+    """The loaded checkpoint's name from its model_meta.json (1.0 does not record one) and whether it takes a language."""
+    import json
+    from pathlib import Path
+
+    name = None
+    try:
+        source = Path(model.config._name_or_path)
+        meta = source / "model_meta.json" if source.is_dir() else None
+        if meta is None:
+            from huggingface_hub import hf_hub_download
+
+            meta = Path(hf_hub_download(settings.SRAVAANI_MODEL, "model_meta.json", token=settings.HF_TOKEN))
+        name = (json.loads(meta.read_text(encoding="utf-8")).get("source_checkpoint") or {}).get("name")
+    except Exception:
+        pass
+    return {"checkpoint": (name or "").removesuffix(".nemo") or "SraVaani-1.0", "language": supports_language(model)}
 
 
 def decode(audio_path) -> tuple:
@@ -99,16 +126,22 @@ def decode(audio_path) -> tuple:
     return pieces, round(len(audio) / SAMPLE_RATE, 1)
 
 
-def run_pieces(model, pieces, batch_size) -> list:
-    """Model text for each piece, sent to the model batch_size pieces at a time."""
+def run_pieces(model, pieces, batch_size, language=None, blank_penalty=None) -> list:
+    """Model text for each piece, sent to the model batch_size pieces at a time, restricted to the language's script when given."""
     import torch
 
+    if language and not supports_language(model):
+        raise ValueError(f"language needs SraVaani-1.5 or later; this server runs {settings.SRAVAANI_MODEL}")
+    extra = {}
+    if language:
+        penalty = settings.SRAVAANI_BLANK_PENALTY if blank_penalty is None else blank_penalty
+        extra = {"languages": [language], **({"blank_penalty": penalty} if penalty is not None else {})}
     tensors = [torch.from_numpy(p) for p in pieces]
     texts = []
     with torch.inference_mode():
         for s in range(0, len(tensors), batch_size):
             batch = tensors[s:s + batch_size]
-            texts += [h.text for h in model.transcribe(batch, batch_size=len(batch), return_hypotheses=True)]
+            texts += [h.text for h in model.transcribe(batch, batch_size=len(batch), return_hypotheses=True, **extra)]
     return texts
 
 
@@ -117,11 +150,11 @@ def join_texts(texts) -> str:
     return " ".join(t for t in texts if t).strip()
 
 
-def transcribe_call(model, audio_path) -> dict:
+def transcribe_call(model, audio_path, language=None, blank_penalty=None) -> dict:
     """Native-script text of one call plus its audio length, inference time and piece count."""
     pieces, audio_sec = decode(audio_path)
     t0 = time.time()
-    texts = run_pieces(model, pieces, settings.SRAVAANI_PIECE_BATCH)
+    texts = run_pieces(model, pieces, settings.SRAVAANI_PIECE_BATCH, language, blank_penalty)
     return {"text": join_texts(texts), "audio_sec": audio_sec, "infer_sec": round(time.time() - t0, 2), "pieces": len(pieces)}
 
 
@@ -149,18 +182,22 @@ def _collect(requests, first, max_pieces, wait_s) -> list:
 
 
 def _run_group(model, group, max_pieces) -> list:
-    """Transcribe every call in the group in shared GPU batches; returns one result message per call."""
-    flat = [p for _, pieces in group for p in pieces]
+    """Transcribe every call in the group in shared GPU batches, one pass per language; returns one result message per call."""
+    options = {item[2] for item in group}
+    if len(options) > 1:
+        return [msg for opt in options for msg in _run_group(model, [i for i in group if i[2] == opt], max_pieces)]
+    language, blank_penalty = next(iter(options))
+    flat = [p for _, pieces, _ in group for p in pieces]
     t0 = time.time()
     try:
-        texts = run_pieces(model, flat, max_pieces)
+        texts = run_pieces(model, flat, max_pieces, language, blank_penalty)
     except Exception as ex:
         if len(group) == 1:
             return [(group[0][0], {"error": f"{type(ex).__name__}: {ex}"[:300]})]
         return [msg for item in group for msg in _run_group(model, [item], max_pieces)]
     infer = round(time.time() - t0, 2)
     out, pos = [], 0
-    for req_id, pieces in group:
+    for req_id, pieces, _ in group:
         out.append((req_id, {"text": join_texts(texts[pos:pos + len(pieces)]), "infer_sec": infer, "pieces": len(pieces),
                              "batch_calls": len(group), "batch_pieces": len(flat)}))
         pos += len(pieces)
@@ -172,7 +209,7 @@ def batch_loop(device, threads, requests, results, max_pieces, wait_ms) -> None:
     settings.LOG_DIR.mkdir(parents=True, exist_ok=True)
     faulthandler.enable(file=open(settings.FAULT_LOG, "a"), all_threads=True)
     model = load_model(device, threads)
-    results.put(("ready", device))
+    results.put(("ready", {"device": device, **model_info(model)}))
     for group_id in itertools.count():
         first = requests.get()
         if first is None:
@@ -190,11 +227,11 @@ def _init_worker(device: str, threads: int) -> None:
     _model = load_model(device, threads)
 
 
-def _ready() -> str:
-    """Confirm a worker has its model loaded; returns the device it runs on."""
-    return _device
+def _ready() -> dict:
+    """Confirm a worker has its model loaded; returns its device, checkpoint and language support."""
+    return {"device": _device, **model_info(_model)}
 
 
-def _work_file(path: str) -> dict:
+def _work_file(path: str, language=None, blank_penalty=None) -> dict:
     """Transcribe one audio file at an absolute path inside a worker."""
-    return {**transcribe_call(_model, path), "device": _device}
+    return {**transcribe_call(_model, path, language, blank_penalty), "device": _device}
