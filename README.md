@@ -64,13 +64,16 @@ SraVaani-1.0 was released in October 2026 and is what this service ran first. Sr
 
 | System | All | Hindi | Kannada | Malayalam | Tamil | Telugu |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SraVaani-1.0 (this repo)** | **86.4** | 86.5 | **87.5** | **88.4** | **87.5** | **82.3** |
-| SraVaani-1.5 (this repo, `language` set, `blank_penalty=2`) | 78.5 | **89.9** | 78.5 | 69.1 | 80.6 | 74.4 |
-| SraVaani-1.5, ARTPARK hosted API (134 calls) | 62.6 | 88.5 | 47.5 | 55.5 | 52.8 | 53.2 |
+| **SraVaani-1.0 (this repo)** | **86.3** | 86.1 | **87.2** | **86.6** | **87.8** | **83.6** |
+| SraVaani-1.5 (this repo, `language` set, `blank_penalty=2`) | 78.3 | **90.4** | 77.8 | 68.9 | 80.3 | 74.0 |
+| SraVaani-1.5 (this repo, no `language`) | 51.3 | 82.6 | 46.3 | 35.7 | 37.8 | 53.9 |
+| SraVaani-1.5, ARTPARK hosted API (134 calls) | 63.0 | 88.7 | 48.8 | 55.4 | 50.9 | 54.8 |
 
-- 1.5 is better than 1.0 by more than 2 points on 38 calls and worse on 86. It loses a critical fact (amount, gold weight, name, branch, request, outcome) 1.09 times per call against 0.68.
+- 1.5 at its best (`language` set, `blank_penalty=2`) is better than 1.0 by more than 2 points on 45 calls and worse on 90. It loses a critical fact (amount, gold weight, name, branch, request, outcome) 1.05 times per call against 0.64, and invents about as often (0.61 against 0.65), so the gap is speech left out, not misheard.
+- On the same audio 1.5 writes 10 to 22% fewer words per minute than 1.0 in Kannada, Malayalam, Tamil and Telugu, and 25% more in Hindi.
+- Without `language` (how ARTPARK reports its word error rates) 1.5 returns about half the words of 1.0 on these calls (108 against 210 per call) and 7 of 200 transcripts come back empty.
 - 1.5 wins in Hindi only. Malayalam drops most, and there 1.5 also writes almost no English in Latin script (3% of letters, against about 37% in the other languages).
-- The hosted API runs 1.5 on 30-second clips with the default `blank_penalty`; most of its gap comes from that setting, not the clips (1.0 on the same clips scores 86.9).
+- The hosted API runs 1.5 on 30-second clips with the default `blank_penalty`; the clips are not the problem (1.0 on the same clips scores 87.3).
 - In a blind three-way round with no answer key, the judge scored coverage at Sarvam 90.1, SraVaani-1.0 87.1, SraVaani-1.5 78.4.
 
 **Our take:** keep 1.0 as the default for mixed South Indian call traffic. 1.5 is worth it for Hindi-only traffic.
